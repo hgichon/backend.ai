@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 import aiohttp
 import graphene
 
+from ai.backend.common.exception import BackendAIError
 from ai.backend.common.types import HardwareMetadata
 from ai.backend.logging.structured import StructuredLogger
 from ai.backend.manager.clients.storage_proxy.session_manager import (
@@ -25,6 +26,9 @@ __all__ = (
 )
 
 log = StructuredLogger(logging.getLogger(__spec__.name))
+
+# Mirrors ai.backend.storage.volumes.abc.CAP_METRIC, which the manager does not depend on.
+_CAP_METRIC = "metric"
 
 
 class StorageVolume(graphene.ObjectType):  # type: ignore[misc]
@@ -50,12 +54,22 @@ class StorageVolume(graphene.ObjectType):  # type: ignore[misc]
 
     async def resolve_performance_metric(self, info: graphene.ResolveInfo) -> Mapping[str, Any]:
         ctx: GraphQueryContext = info.context
+        # Backends without the "metric" capability (e.g., vfs) reject this API with 400.
+        # Skip the call so that it does not fail the query for the other fields.
+        if _CAP_METRIC not in (self.capabilities or ()):
+            return {}
         try:
             proxy_name, volume_name = ctx.storage_manager.get_proxy_and_volume(self.id)
             manager_client = ctx.storage_manager.get_manager_facing_client(proxy_name)
             storage_reply = await manager_client.get_volume_performance_metric(volume_name)
             return cast(Mapping[str, Any], storage_reply["metric"])
-        except aiohttp.ClientResponseError:
+        except (aiohttp.ClientResponseError, BackendAIError) as e:
+            # The storage-proxy client translates error responses to BackendAIError.
+            log.warning(
+                "storage volume performance metric unavailable",
+                volume=self.id,
+                error=repr(e),
+            )
             return {}
 
     async def resolve_usage(self, info: graphene.ResolveInfo) -> Mapping[str, Any]:
